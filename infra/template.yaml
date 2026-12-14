@@ -1,0 +1,415 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  FinLogix Austral SpA - LogixPortal (Nginx) + LogixPay-API (Flask) en Docker,
+  Multi-AZ detras de un ALB, secretos en Secrets Manager, S3 cifrado y CloudTrail.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: finlogix
+  BackendImage:
+    Type: String
+    Description: URI completa de la imagen del backend en ECR (con tag).
+  FrontendImage:
+    Type: String
+    Description: URI completa de la imagen del frontend en ECR (con tag).
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CreateIamRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' crea un rol IAM de minimo privilegio (si tu cuenta lo permite).
+      'false' reutiliza el rol/perfil preexistente de AWS Academy.
+  ExistingInstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+  ExistingRoleName:
+    Type: String
+    Default: LabRole
+  CreateTrail:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Conditions:
+  UseNewRole: !Equals [!Ref CreateIamRole, 'true']
+  MakeTrail: !Equals [!Ref CreateTrail, 'true']
+
+Resources:
+  # ---------------------------------------------------------------- Red
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-vpc'}]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-igw'}]
+
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-subnet-a'}]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-subnet-b'}]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-rt'}]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+
+  RtAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
+
+  RtAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
+
+  # ------------------------------------------- Security Groups encadenados
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB publico - solo HTTP entrante, saliente solo hacia la VPC
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP publico hacia el ALB}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.20.0.0/16, Description: ALB hacia Frontend}
+        - {IpProtocol: tcp, FromPort: 5000, ToPort: 5000, CidrIp: 10.20.0.0/16, Description: ALB hacia Backend}
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-alb-sg'}]
+
+  AppSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos de aplicacion - solo aceptan trafico desde el SG del ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSg, Description: Frontend solo desde ALB}
+        - {IpProtocol: tcp, FromPort: 5000, ToPort: 5000, SourceSecurityGroupId: !Ref AlbSg, Description: Backend solo desde ALB}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: 'HTTPS saliente hacia ECR, Secrets Manager y S3'}
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-app-sg'}]
+
+  # ------------------------------------------------ Secretos (Secrets Manager)
+  AppCredsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectName}/app-credentials'
+      Description: Credenciales de la API generadas por CloudFormation (sin valores en el repositorio)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "operador"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectName}/jwt-signing-key'
+      Description: Llave de firma de tokens JWT
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------- Identidad (IAM)
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: UseNewRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: least-privilege-app
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref AppCredsSecret, !Ref JwtSecret]
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !Sub 'arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${ArtifactsBucket.Arn}/backups/*'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: UseNewRole
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ------------------------------------------------ S3 (respaldos/artefactos)
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-artifacts'}]
+
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ArtifactsBucket.Arn, !Sub '${ArtifactsBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Sid: DenyDestructiveActionsFromAppRole
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteBucket
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketPolicy
+              - s3:PutBucketPublicAccessBlock
+              - s3:PutEncryptionConfiguration
+              - s3:PutBucketVersioning
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: [!GetAtt ArtifactsBucket.Arn, !Sub '${ArtifactsBucket.Arn}/*']
+            Condition:
+              ArnEquals:
+                'aws:PrincipalArn': !Sub
+                  - 'arn:aws:iam::${AWS::AccountId}:role/${RoleName}'
+                  - RoleName: !If [UseNewRole, !Ref InstanceRole, !Ref ExistingRoleName]
+
+  # ------------------------------------------------------ CloudTrail
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Condition: MakeTrail
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: MakeTrail
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition: {StringEquals: {'s3:x-amz-acl': bucket-owner-full-control}}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt TrailBucket.Arn, !Sub '${TrailBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: MakeTrail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub '${ProjectName}-trail'
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      EnableLogFileValidation: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: false
+
+  # --------------------------------------------- Computo (Launch Template)
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-app-lt'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !If [UseNewRole, !Ref InstanceProfile, !Ref ExistingInstanceProfileName]
+        SecurityGroupIds: [!Ref AppSg]
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 2
+        Monitoring: {Enabled: true}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 12, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y docker
+            systemctl enable --now docker
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+            IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZN=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+            docker run -d --name backend --restart always -p 5000:5000 \
+              --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+              -e AWS_REGION=${AWS::Region} -e CREDS_SECRET_ID=${AppCredsSecret} -e JWT_SECRET_ID=${JwtSecret} \
+              -e INSTANCE_ID=$IID -e AZ=$AZN ${BackendImage}
+            docker run -d --name frontend --restart always -p 8080:8080 \
+              --cap-drop ALL --security-opt no-new-privileges ${FrontendImage}
+            echo "nodo $IID en $AZN desplegado $(date -u +%FT%TZ)" | aws s3 cp - s3://${ArtifactsBucket}/backups/boot-$IID.txt --region ${AWS::Region} || true
+
+  AppNodeA:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId: !Ref SubnetA
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-node-a'}]
+
+  AppNodeB:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId: !Ref SubnetB
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-node-b'}]
+
+  # ------------------------------------------------------ Balanceador
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref AlbSg]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+        - {Key: deletion_protection.enabled, Value: 'false'}
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-alb'}]
+
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+        - {Id: !Ref AppNodeA, Port: 8080}
+        - {Id: !Ref AppNodeB, Port: 8080}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 5000
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+        - {Id: !Ref AppNodeA, Port: 5000}
+        - {Id: !Ref AppNodeB, Port: 5000}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref FrontendTargetGroup}
+
+  ApiRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values: [/api/*, /health]
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref BackendTargetGroup}
+
+Outputs:
+  AlbDnsName:
+    Description: DNS publico del ALB (punto de acceso a Frontend y API)
+    Value: !GetAtt Alb.DNSName
+  ArtifactsBucketName:
+    Value: !Ref ArtifactsBucket
+  AppCredsSecretArn:
+    Value: !Ref AppCredsSecret
+  NodeAInstanceId:
+    Value: !Ref AppNodeA
+  NodeBInstanceId:
+    Value: !Ref AppNodeB

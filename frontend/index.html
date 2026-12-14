@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogixPortal · FinLogix Austral</title>
+<style>
+  :root{
+    --ink:#10243a; --steel:#566678; --line:#cfd8e0; --bg:#eef2f5; --panel:#ffffff;
+    --signal:#c2410c; --signal-ink:#ffffff; --ok:#1f7a4d; --bad:#b42318;
+    --font:"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:16px/1.5 var(--font);color:var(--ink);background:var(--bg)}
+  header{background:var(--ink);color:#fff;padding:20px 24px}
+  header h1{margin:0;font-size:1.35rem;letter-spacing:.01em}
+  header p{margin:2px 0 0;color:#b9c6d3;font-size:.9rem}
+  main{max-width:960px;margin:24px auto;padding:0 16px;display:grid;gap:16px;grid-template-columns:1fr 2fr}
+  @media (max-width:760px){main{grid-template-columns:1fr}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:18px}
+  h2{font-size:1.05rem;margin:0 0 12px}
+  label{display:block;font-size:.9rem;color:var(--steel);margin:10px 0 4px}
+  input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:4px;font:inherit}
+  input:focus-visible,button:focus-visible{outline:3px solid #f59e0b;outline-offset:1px}
+  button{margin-top:14px;padding:9px 16px;border:0;border-radius:4px;background:var(--signal);color:var(--signal-ink);font:inherit;font-weight:600;cursor:pointer}
+  button.secondary{background:#e3e9ee;color:var(--ink);margin-left:8px}
+  dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:.92rem}
+  dt{color:var(--steel)} dd{margin:0;font-weight:600;word-break:break-all}
+  .state-ok{color:var(--ok)} .state-bad{color:var(--bad)}
+  table{width:100%;border-collapse:collapse;font-size:.92rem;margin-top:8px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  #msg{min-height:1.4em;margin-top:10px;font-size:.92rem}
+  .scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>LogixPortal</h1>
+  <p>Liquidación y trazabilidad de carga · FinLogix Austral SpA</p>
+</header>
+<main>
+  <section aria-labelledby="h-estado">
+    <h2 id="h-estado">Estado del servicio</h2>
+    <dl>
+      <dt>API</dt><dd id="st">consultando…</dd>
+      <dt>Nodo</dt><dd id="node">–</dd>
+      <dt>Zona</dt><dd id="az">–</dd>
+    </dl>
+    <button class="secondary" id="btn-refresh" type="button" style="margin-left:0">Actualizar</button>
+  </section>
+
+  <div>
+    <section aria-labelledby="h-login">
+      <h2 id="h-login">Ingresar</h2>
+      <label for="u">Usuario</label>
+      <input id="u" autocomplete="username">
+      <label for="p">Contraseña</label>
+      <input id="p" type="password" autocomplete="current-password">
+      <button id="btn-login" type="button">Iniciar sesión</button>
+      <div id="msg" role="status"></div>
+    </section>
+
+    <section aria-labelledby="h-liq" style="margin-top:16px">
+      <h2 id="h-liq">Liquidaciones</h2>
+      <button id="btn-liq" type="button" style="margin-top:0">Consultar liquidaciones</button>
+      <div class="scroll"><table id="tbl" hidden>
+        <thead><tr><th>Guía</th><th>Transportista</th><th>Monto (CLP)</th><th>Estado</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+
+<script>
+let token = null;
+const $ = (id) => document.getElementById(id);
+
+async function health(){
+  try{
+    const r = await fetch('/health', {cache:'no-store'});
+    const j = await r.json();
+    $('st').textContent = j.status === 'ok' ? 'operativa' : 'degradada';
+    $('st').className = j.status === 'ok' ? 'state-ok' : 'state-bad';
+    $('node').textContent = j.instance; $('az').textContent = j.az;
+  }catch(e){
+    $('st').textContent = 'sin respuesta'; $('st').className = 'state-bad';
+  }
+}
+
+async function login(){
+  $('msg').textContent = 'Validando…';
+  const r = await fetch('/api/v1/auth/login', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username:$('u').value, password:$('p').value})
+  });
+  const j = await r.json().catch(()=>({}));
+  if(r.ok){ token = j.access_token; $('p').value=''; $('msg').textContent = 'Sesión iniciada (expira en 15 minutos).'; $('msg').className='state-ok'; }
+  else { token = null; $('msg').textContent = 'No se pudo ingresar: ' + (j.error || r.status); $('msg').className='state-bad'; }
+}
+
+async function liquidaciones(){
+  const r = await fetch('/api/v1/liquidaciones', {headers: token ? {Authorization:'Bearer '+token} : {}});
+  if(!r.ok){ $('msg').textContent = 'Consulta rechazada (' + r.status + '). Inicia sesión primero.'; $('msg').className='state-bad'; return; }
+  const j = await r.json();
+  const tb = $('tbl').querySelector('tbody'); tb.replaceChildren();
+  for(const l of j.liquidaciones){
+    const tr = document.createElement('tr');
+    [l.guia, l.transportista, l.monto_clp.toLocaleString('es-CL'), l.estado].forEach((v,i)=>{
+      const td = document.createElement('td'); td.textContent = v; if(i===2) td.className='num'; tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+  $('tbl').hidden = false;
+}
+
+$('btn-login').addEventListener('click', login);
+$('btn-liq').addEventListener('click', liquidaciones);
+$('btn-refresh').addEventListener('click', health);
+health();
+</script>
+</body>
+</html>

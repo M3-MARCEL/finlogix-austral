@@ -1,0 +1,18 @@
+# Gate 2 (IaC). Las excepciones siguientes son RIESGOS ACEPTADOS Y DOCUMENTADOS
+# (restricciones de AWS Academy / sin dominio propio / costo). Se reportan en el Paso 6
+# del informe como riesgos residuales con su mejora propuesta.
+framework:
+  - cloudformation
+file:
+  - infra/template.yaml
+compact: true
+quiet: true
+skip-check:
+  - CKV_AWS_2     # Listener HTTP: sin dominio/certificado ACM -> mejora: HTTPS + redirect (SC-8, SC-13)
+  - CKV_AWS_103   # Politica TLS 1.2: depende de tener listener HTTPS
+  - CKV_AWS_260   # Puerto 80 publico en ALB: es el punto de entrada del servicio
+  - CKV_AWS_91    # Access logs del ALB: mejora -> AU-2/AU-12 con bucket dedicado
+  - CKV_AWS_18    # Access logging de buckets S3: mejora -> bucket de logs dedicado
+  - CKV_AWS_149   # Secrets Manager con CMK: se usa la llave administrada aws/secretsmanager (costo KMS)
+  - CKV_AWS_35    # CloudTrail con CMK: se usa SSE-S3 (costo KMS)
+  - CKV_AWS_67    # CloudTrail multi-region: alcance acotado a us-east-1 (limitacion del laboratorio)
